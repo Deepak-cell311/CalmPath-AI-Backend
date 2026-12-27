@@ -4,7 +4,9 @@ type Account = { id: string; accountType: string | null; facilityId: string | nu
 type Patient = { userId: string | null; facilityId: string | null };
 type Store = { getUser(id: string): Promise<Account | undefined>; getPatient(id: number): Promise<Patient | undefined> };
 
-export function patientFilter(user: Account): { userId: string } | { facilityId: string } | undefined {
+export type PatientFilter = { userId: string } | { facilityId: string };
+
+export function patientFilter(user: Account): PatientFilter | undefined {
     if (user.isActive === false) return;
     if (user.accountType === "Facility Staff") {
         const facilityId = user.facilityStaffFacilityId || user.facilityId;

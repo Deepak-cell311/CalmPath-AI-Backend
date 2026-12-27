@@ -43,8 +43,26 @@ import {
   memoryPhotos,
 } from "../shared/schema";
 import { db } from "./db";
-import { eq, desc, sql, and } from "drizzle-orm";
+import { eq, desc, sql, and, inArray } from "drizzle-orm";
+import type { PatientFilter } from "./auth/patient-access";
 import { alias } from 'drizzle-orm/pg-core';
+
+// Used inside the same SQL statement as the resource mutation or read.
+function scopedPatientIds(filter: PatientFilter) {
+  return db.select({ id: patients.id }).from(patients).where(
+    'userId' in filter ? eq(patients.userId, filter.userId) : eq(patients.facilityId, filter.facilityId)
+  );
+}
+
+type FacilityMemberSummary = {
+  id: number | string;
+  firstName: string | null;
+  lastName: string | null;
+  type: "patient" | "family_member";
+  displayName: string;
+  status: string;
+  roomNumber: string | null;
+};
 
 // Interface for storage operations
 export interface IStorage {
@@ -67,24 +85,26 @@ export interface IStorage {
   getPatientPhotos(patientId: number): Promise<TherapeuticPhoto[]>;
   createConversation(data: InsertConversation): Promise<Conversation>;
   createTherapeuticPhoto(data: InsertTherapeuticPhoto): Promise<TherapeuticPhoto>;
-  deleteTherapeuticPhoto(id: number): Promise<void>;
-  getUnreadAlerts(): Promise<Alert[]>;
-  markAlertAsRead(id: number): Promise<void>;
-  getPatientStatusCounts(): Promise<{ status: string; count: number }[]>;
+  deleteTherapeuticPhoto(id: number, filter: PatientFilter): Promise<boolean>;
+  getUnreadAlerts(): Promise<Alert[]>; // background task only
+  getScopedUnreadAlerts(filter: PatientFilter): Promise<Alert[]>;
+  markAlertAsRead(id: number, filter: PatientFilter): Promise<boolean>;
+  getPatientStatusCounts(filter: PatientFilter): Promise<{ status: string; count: number }[]>;
+  getScopedFacilityMembers(filter: { facilityId: string }): Promise<FacilityMemberSummary[]>;
   getPatientsWithNoRecentActivity(hours: number): Promise<Patient[]>;
   createAlert(data: InsertAlert): Promise<Alert>;
   createMoodLog(data: InsertMoodLog): Promise<MoodLog>;
   getMedications(patientId: number): Promise<Medication[]>;
   createMedication(data: InsertMedication): Promise<Medication>;
-  deleteMedication(id: number): Promise<void>;
+  deleteMedication(id: number, filter: PatientFilter): Promise<boolean>;
   
   // Reminder operations
   getPatientReminders(patientId: number): Promise<Reminder[]>;
   createReminder(data: InsertReminder): Promise<Reminder>;
-  updateReminder(id: number, data: Partial<Reminder>): Promise<Reminder>;
-  deleteReminder(id: number): Promise<void>;
+  updateReminder(id: number, data: Partial<Reminder>, filter: PatientFilter): Promise<Reminder | undefined>;
+  deleteReminder(id: number, filter: PatientFilter): Promise<boolean>;
   getActiveRemindersForPatient(patientId: number): Promise<Reminder[]>;
-  markReminderAsCompleted(id: number): Promise<void>;
+  markReminderAsCompleted(id: number, filter: PatientFilter): Promise<boolean>;
   
   // Personal info operations
   getPersonalInfo(patientId: number): Promise<PersonalInfo | undefined>;
@@ -119,14 +139,7 @@ export interface IStorage {
 export class DatabaseStorage implements IStorage {
   // User operations
   async getUser(id: string): Promise<User | undefined> {
-    console.log("Storage: Getting user with ID:", id, "type:", typeof id);
-    
-    // Debug: Check what users exist in the database
-    const allUsers = await db.select().from(users);
-    console.log("Storage: All users in database:", allUsers.map(u => ({ id: u.id, email: u.email })));
-    
     const [user] = await db.select().from(users).where(eq(users.id, id));
-    console.log("Storage: User lookup result:", user ? { id: user.id, email: user.email } : "not found");
     return user;
   }
 
@@ -239,11 +252,20 @@ export class DatabaseStorage implements IStorage {
     return photo;
   }
 
-  async deleteTherapeuticPhoto(id: number): Promise<void> {
-    await db.delete(therapeuticPhotos).where(eq(therapeuticPhotos.id, id));
+  async deleteTherapeuticPhoto(id: number, filter: PatientFilter): Promise<boolean> {
+    const changed = await db.delete(therapeuticPhotos).where(and(eq(therapeuticPhotos.id, id), inArray(therapeuticPhotos.patientId, scopedPatientIds(filter)))).returning({ id: therapeuticPhotos.id });
+    return changed.length > 0;
   }
 
   async getUnreadAlerts(): Promise<Alert[]> {
+    return this.readAlerts();
+  }
+
+  async getScopedUnreadAlerts(filter: PatientFilter): Promise<Alert[]> {
+    return this.readAlerts(filter);
+  }
+
+  private async readAlerts(filter?: PatientFilter): Promise<Alert[]> {
       const patient = alias(patients, 'patient');
       const alertWithPatient = await db
           .select({
@@ -252,7 +274,7 @@ export class DatabaseStorage implements IStorage {
           })
           .from(alerts)
           .leftJoin(patient, eq(alerts.patientId, patient.id))
-          .where(eq(alerts.isRead, false))
+          .where(and(eq(alerts.isRead, false), filter ? inArray(alerts.patientId, scopedPatientIds(filter)) : undefined))
           .orderBy(desc(alerts.createdAt));
 
       return alertWithPatient.map(ap => ({
@@ -261,16 +283,42 @@ export class DatabaseStorage implements IStorage {
       }));
   }
 
-  async markAlertAsRead(id: number): Promise<void> {
-    await db.update(alerts).set({ isRead: true }).where(eq(alerts.id, id));
+  async markAlertAsRead(id: number, filter: PatientFilter): Promise<boolean> {
+    const changed = await db.update(alerts).set({ isRead: true }).where(and(eq(alerts.id, id), inArray(alerts.patientId, scopedPatientIds(filter)))).returning({ id: alerts.id });
+    return changed.length > 0;
   }
 
-  async getPatientStatusCounts(): Promise<{ status: string; count: number }[]> {
+  async getPatientStatusCounts(filter: PatientFilter): Promise<{ status: string; count: number }[]> {
     const result: { status: string, count: number }[] = await db.select({
       status: patients.status,
       count: sql<number>`count(*)::int`
-    }).from(patients).groupBy(patients.status);
+    }).from(patients).where(inArray(patients.id, scopedPatientIds(filter))).groupBy(patients.status);
     return result;
+  }
+
+  async getScopedFacilityMembers(filter: { facilityId: string }): Promise<FacilityMemberSummary[]> {
+    // Only select fields needed for the dashboard. Never read contact, credential,
+    // subscription, or clinical details from these tables for this response.
+    const facilityPatients = await db.select({
+      id: patients.id, firstName: patients.firstName, lastName: patients.lastName,
+      status: patients.status, roomNumber: patients.roomNumber
+    }).from(patients).where(eq(patients.facilityId, filter.facilityId));
+    const invitedFamily = await db.select({
+      id: users.id, firstName: users.firstName, lastName: users.lastName, isActive: users.isActive
+    }).from(users).where(and(eq(users.facilityId, filter.facilityId),
+      eq(users.usedInviteCode, true), eq(users.accountType, "Family Member")));
+    return [
+      ...facilityPatients.map(patient => ({
+        ...patient, type: "patient" as const,
+        displayName: [patient.firstName, patient.lastName].filter(Boolean).join(" ")
+      })),
+      ...invitedFamily.map(family => ({
+        id: family.id, firstName: family.firstName, lastName: family.lastName,
+        type: "family_member" as const,
+        displayName: [family.firstName, family.lastName].filter(Boolean).join(" "),
+        status: family.isActive === false ? "inactive" : "active", roomNumber: null
+      }))
+    ];
   }
 
   async getPatientsWithNoRecentActivity(hours: number): Promise<Patient[]> {
@@ -296,8 +344,9 @@ export class DatabaseStorage implements IStorage {
     return med;
   }
 
-  async deleteMedication(id: number): Promise<void> {
-    await db.delete(medications).where(eq(medications.id, id));
+  async deleteMedication(id: number, filter: PatientFilter): Promise<boolean> {
+    const changed = await db.delete(medications).where(and(eq(medications.id, id), inArray(medications.patientId, scopedPatientIds(filter)))).returning({ id: medications.id });
+    return changed.length > 0;
   }
 
   // Reminder operations
@@ -310,25 +359,27 @@ export class DatabaseStorage implements IStorage {
     return reminder;
   }
 
-  async updateReminder(id: number, data: Partial<Reminder>): Promise<Reminder> {
+  async updateReminder(id: number, data: Partial<Reminder>, filter: PatientFilter): Promise<Reminder | undefined> {
     const [reminder] = await db
       .update(reminders)
       .set(data)
-      .where(eq(reminders.id, id))
+      .where(and(eq(reminders.id, id), inArray(reminders.patientId, scopedPatientIds(filter))))
       .returning();
     return reminder;
   }
 
-  async deleteReminder(id: number): Promise<void> {
-    await db.delete(reminders).where(eq(reminders.id, id));
+  async deleteReminder(id: number, filter: PatientFilter): Promise<boolean> {
+    const changed = await db.delete(reminders).where(and(eq(reminders.id, id), inArray(reminders.patientId, scopedPatientIds(filter)))).returning({ id: reminders.id });
+    return changed.length > 0;
   }
 
   async getActiveRemindersForPatient(patientId: number): Promise<Reminder[]> {
     return db.select().from(reminders).where(and(eq(reminders.patientId, patientId), eq(reminders.isCompleted, false)));
   }
 
-  async markReminderAsCompleted(id: number): Promise<void> {
-    await db.update(reminders).set({ isCompleted: true }).where(eq(reminders.id, id));
+  async markReminderAsCompleted(id: number, filter: PatientFilter): Promise<boolean> {
+    const changed = await db.update(reminders).set({ isCompleted: true }).where(and(eq(reminders.id, id), inArray(reminders.patientId, scopedPatientIds(filter)))).returning({ id: reminders.id });
+    return changed.length > 0;
   }
 
   // Personal info operations

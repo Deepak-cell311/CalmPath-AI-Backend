@@ -12,6 +12,7 @@ import { setupAuth, isAuthenticated, isAuthenticatedToken } from "./auth/middlew
 import session from "express-session";
 import { issueToken, verifyToken, requireAuthConfiguration } from "./auth/token";
 import { blockUnsafeDebug, patientScope, patientFilter } from "./auth/patient-access";
+import { registerPatientResourceRoutes } from "./patient-resource-routes";
 import connectPgSimple from "connect-pg-simple";
 import bcrypt from "bcryptjs";
 import z from "zod";
@@ -880,65 +881,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
     app.use("/api/patients/:id", isAuthenticatedToken, patientScope(storage));
 
-    // Get facility members (patients + invited family members)
-    app.get("/api/facility/members", async (req, res) => {
-        try {
-            const { facilityId } = req.query;
-
-            if (!facilityId || typeof facilityId !== 'string') {
-                res.status(400).json({ message: "Facility ID is required" });
-                return;
-            }
-
-            // Get patients from the patients table
-            const facilityPatients = await db
-                .select()
-                .from(patients)
-                .where(eq(patients.facilityId, facilityId));
-
-            // Get family members from the users table who used invite codes for this facility
-            const invitedFamilyMembers = await db
-                .select()
-                .from(users)
-                .where(
-                    and(
-                        eq(users.facilityId, facilityId),
-                        eq(users.usedInviteCode, true),
-                        eq(users.accountType, 'Family Member')
-                    )
-                );
-
-            // Combine and format the results
-            const facilityMembers = [
-                // Patients
-                ...facilityPatients.map((patient: any) => ({
-                    ...patient,
-                    type: 'patient',
-                    displayName: `${patient.firstName} ${patient.lastName}`,
-                    status: patient.status || 'active'
-                })),
-                // Invited family members
-                ...invitedFamilyMembers.map((user: any) => ({
-                    id: user.id,
-                    firstName: user.firstName,
-                    lastName: user.lastName,
-                    email: user.email,
-                    phoneNumber: user.phoneNumber,
-                    type: 'family_member',
-                    displayName: `${user.firstName} ${user.lastName}`,
-                    status: 'active',
-                    usedInviteCode: user.usedInviteCode,
-                    subscriptionStatus: user.subscriptionStatus
-                }))
-            ];
-
-            res.json(facilityMembers);
-        } catch (error) {
-            console.error("Error fetching facility members:", error);
-            res.status(500).json({ message: "Failed to fetch facility members" });
-        }
-    });
-
     // Get a specific patient by ID
     app.get("/api/patients/:id", async (req, res) => {
         try {
@@ -1416,56 +1358,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
     });
 
-    // Delete a photo by ID
-    app.delete("/api/photos/:id", async (req, res) => {
-        try {
-            const id = parseInt(req.params.id);
-            await storage.deleteTherapeuticPhoto(id);
-            res.json({ message: "Photo deleted successfully" });
-        } catch (error) {
-            console.error("Error deleting photo:", error);
-            res.status(500).json({ message: "Failed to delete photo" });
-        }
-    });
-
-    // ===================== Alerts routes ======================== //
-
-    // Get all unread alerts
-    app.get("/api/alerts", async (req, res) => {
-        try {
-            const alerts = await storage.getUnreadAlerts();
-            res.json(alerts);
-        } catch (error) {
-            console.error("Error fetching alerts:", error);
-            res.status(500).json({ message: "Failed to fetch alerts" });
-        }
-    });
-
-    // Mark alert as read
-    app.patch("/api/alerts/:id/read", async (req, res) => {
-        try {
-            const id = parseInt(req.params.id);
-            await storage.markAlertAsRead(id);
-            res.json({ message: "Alert marked as read" });
-        } catch (error) {
-            console.error("Error marking alert as read:", error);
-            res.status(500).json({ message: "Failed to mark alert as read" });
-        }
-    });
-
-    // ============================ Analytics routes ==================== //
-
-
-    // Get patient counts per status (e.g., anxious, ok, good)
-    app.get("/api/analytics/status-counts", async (req, res) => {
-        try {
-            const counts = await storage.getPatientStatusCounts();
-            res.json(counts);
-        } catch (error) {
-            console.error("Error fetching status counts:", error);
-            res.status(500).json({ message: "Failed to fetch analytics" });
-        }
-    });
+    registerPatientResourceRoutes(app, storage);
 
     // Background task to check for inactive patients
     setInterval(async () => {
@@ -2096,19 +1989,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
             res.status(400).json({ message: "Invalid medication data" });
         }
     });
-
-    // Delete a medication
-    app.delete("/api/medications/:id", async (req, res) => {
-        try {
-            const id = parseInt(req.params.id);
-            await storage.deleteMedication(id);
-            res.json({ message: "Medication deleted successfully" });
-        } catch (error) {
-            console.error("Error deleting medication:", error);
-            res.status(500).json({ message: "Failed to delete medication" });
-        }
-    });
-
 
     // ===================== Stripe routes ===================== //
 
@@ -3657,73 +3537,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         } catch (error) {
             console.error("Error creating reminder:", error);
             res.status(500).json({ message: "Failed to create reminder" });
-        }
-    });
-
-    // Update a reminder
-    app.put("/api/reminders/:id", async (req, res) => {
-        try {
-            const reminderId = parseInt(req.params.id);
-            if (isNaN(reminderId)) {
-                res.status(400).json({ message: "Invalid reminder ID" });
-                return;
-            }
-
-            const { message, scheduledTime, isActive } = req.body;
-            const updateData: any = {};
-
-            if (message !== undefined) updateData.message = message;
-            if (scheduledTime !== undefined) {
-                const scheduledDate = new Date(scheduledTime);
-                if (scheduledDate <= new Date()) {
-                    res.status(400).json({ message: "Scheduled time must be in the future" });
-                    return;
-                }
-                updateData.scheduledTime = scheduledDate;
-            }
-            if (isActive !== undefined) updateData.isActive = isActive;
-
-            updateData.updatedAt = new Date();
-
-            const reminder = await storage.updateReminder(reminderId, updateData);
-            res.json(reminder);
-        } catch (error) {
-            console.error("Error updating reminder:", error);
-            res.status(500).json({ message: "Failed to update reminder" });
-        }
-    });
-
-    // Delete a reminder
-    app.delete("/api/reminders/:id", async (req, res) => {
-        try {
-            const reminderId = parseInt(req.params.id);
-            if (isNaN(reminderId)) {
-                res.status(400).json({ message: "Invalid reminder ID" });
-                return;
-            }
-
-            await storage.deleteReminder(reminderId);
-            res.status(204).send();
-        } catch (error) {
-            console.error("Error deleting reminder:", error);
-            res.status(500).json({ message: "Failed to delete reminder" });
-        }
-    });
-
-    // Mark reminder as completed
-    app.post("/api/reminders/:id/complete", async (req, res) => {
-        try {
-            const reminderId = parseInt(req.params.id);
-            if (isNaN(reminderId)) {
-                res.status(400).json({ message: "Invalid reminder ID" });
-                return;
-            }
-
-            await storage.markReminderAsCompleted(reminderId);
-            res.json({ message: "Reminder marked as completed" });
-        } catch (error) {
-            console.error("Error completing reminder:", error);
-            res.status(500).json({ message: "Failed to complete reminder" });
         }
     });
 
