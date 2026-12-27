@@ -10,6 +10,8 @@ import type { NextFunction } from "express";
 import { createUser, getUserByEmail, User } from "./auth";
 import { setupAuth, isAuthenticated, isAuthenticatedToken } from "./auth/middleware";
 import session from "express-session";
+import { issueToken, verifyToken, requireAuthConfiguration } from "./auth/token";
+import { blockUnsafeDebug, patientScope, patientFilter } from "./auth/patient-access";
 import connectPgSimple from "connect-pg-simple";
 import bcrypt from "bcryptjs";
 import z from "zod";
@@ -52,8 +54,7 @@ function getProtocol(req: Request): string {
     console.log('req.headers[x-forwarded-for]:', req.headers['x-forwarded-for']);
     console.log('req.headers[host]:', req.headers['host']);
     console.log('req.headers[origin]:', req.headers['origin']);
-    console.log('req.headers[referer]:', req.headers['referer']);
-    console.log('All headers:', JSON.stringify(req.headers, null, 2));
+
     
     let protocol = req.protocol;
     
@@ -138,10 +139,13 @@ const upload = multer({
 
 export async function registerRoutes(app: Express): Promise<Server> {
 
+    const sessionSecret = requireAuthConfiguration();
+    app.use(blockUnsafeDebug);
+
     // Add request logging middleware for debugging
     app.use((req, res, next) => {
         console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
-        console.log('Headers:', JSON.stringify(req.headers, null, 2));
+
         next();
     });
 
@@ -241,7 +245,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
     app.use(session({
         store: sessionStore,
-        secret: process.env.SESSION_SECRET || "repair-request-secret",
+        secret: sessionSecret,
         resave: true, // Changed to true to ensure sessions are saved
         saveUninitialized: false,
         cookie: {
@@ -270,31 +274,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         } else {
             next(err);
         }
-    });
-
-    // Add session debugging middleware
-    app.use((req: Request, res: Response, next: NextFunction) => {
-        console.log(`[${new Date().toISOString()}] ${req.method} ${req.path} - Session ID: ${req.sessionID}`);
-        console.log(`[${new Date().toISOString()}] Session exists: ${!!req.session}`);
-        console.log(`[${new Date().toISOString()}] Session user exists: ${!!req.session?.user}`);
-        console.log(`[${new Date().toISOString()}] Session userId exists: ${!!req.session?.user?.userId}`);
-
-        if (req.session?.user) {
-            console.log(`[${new Date().toISOString()}] User in session: ${req.session.user.email}`);
-            console.log(`[${new Date().toISOString()}] User ID in session: ${req.session.user.userId}`);
-        }
-
-        // Add response interceptor to log session changes
-        const originalSend = res.send;
-        res.send = function (data) {
-            console.log(`[${new Date().toISOString()}] Response sent for ${req.method} ${req.path}`);
-            if (req.session?.user) {
-                console.log(`[${new Date().toISOString()}] Session user after response: ${req.session.user.email}`);
-            }
-            return originalSend.call(this, data);
-        };
-
-        next();
     });
 
     app.get("/api/health", (req, res) => {
@@ -459,7 +438,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
             };
 
             console.log('Setting test user session with ID:', req.sessionID);
-            console.log('Test user session data:', req.session.user);
 
             // Force save the session
             req.session.save((err) => {
@@ -587,18 +565,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 return;
             }
 
-            // Generate a simple token
-            const tokenData = {
-                userId: user.id,
-                email: user.email,
-                timestamp: Date.now()
-            };
-            console.log("Login endpoint: Token data:", tokenData);
-            console.log("Login endpoint: Current time:", new Date().toISOString());
-            console.log("Login endpoint: Timestamp value:", tokenData.timestamp);
-            
-            const token = Buffer.from(JSON.stringify(tokenData)).toString('base64');
-            console.log("Login endpoint: Generated token:", token.substring(0, 20) + "...");
+            const token = issueToken(user.id);
 
             res.json({
                 success: true,
@@ -621,64 +588,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
     });
 
     // Token-based user verification
-    app.get("/api/auth/user-token", async (req, res) => {
+    app.get("/api/auth/user-token", isAuthenticatedToken, async (req, res) => {
         try {
-            const authHeader = req.headers.authorization;
-            console.log("User-token endpoint: Auth header:", authHeader ? authHeader.substring(0, 20) + "..." : "none");
-
-            if (!authHeader || !authHeader.startsWith('Bearer ')) {
-                console.log("User-token endpoint: No valid auth header");
-                return res.status(401).json({ message: "No token provided" });
-            }
-
-            const token = authHeader.substring(7); // Remove 'Bearer '
-            console.log("User-token endpoint: Token received:", token.substring(0, 20) + "...");
-
-            try {
-                const decoded = JSON.parse(Buffer.from(token, 'base64').toString());
-                console.log("User-token endpoint: Token decoded:", decoded);
-                console.log("User-token endpoint: Decoded token type:", typeof decoded);
-                console.log("User-token endpoint: Decoded token keys:", Object.keys(decoded));
-                console.log("User-token endpoint: Decoded timestamp:", decoded.timestamp);
-                console.log("User-token endpoint: Decoded timestamp as date:", new Date(decoded.timestamp).toISOString());
-                console.log("User-token endpoint: Current time:", new Date().toISOString());
-                
-                const userId = decoded.userId;
-                console.log("User-token endpoint: Extracted userId:", userId, "type:", typeof userId);
-
-                if (!userId) {
-                    console.log("User-token endpoint: No userId in token");
-                    return res.status(401).json({ message: "Invalid token" });
-                }
-
-                console.log("User-token endpoint: Looking up user:", userId);
-                const user = await storage.getUser(userId);
-
-                if (!user) {
-                    console.log("User-token endpoint: User not found:", userId);
-                    return res.status(404).json({ message: "User not found" });
-                }
-
-                console.log("User-token endpoint: User found:", user.id, user.email);
-                res.json({
-                    id: user.id,
-                    email: user.email,
-                    firstName: user.firstName,
-                    lastName: user.lastName,
-                    accountType: user.accountType,
-                    facilityId: user.facilityId,
-                    role: user.role || "staff"
-                });
-
-            } catch (tokenError) {
-                console.error('Token decode error:', tokenError);
-                res.status(401).json({ message: "Invalid token format" });
-            }
-
-        } catch (error) {
-            console.error("Error fetching user with token:", error);
-            res.status(500).json({ message: "Failed to fetch user" });
-        }
+            const user = await storage.getUser(req.user.userId);
+            if (!user || user.isActive === false) return res.status(401).json({ message: "Invalid user" });
+            res.json({ id: user.id, email: user.email, firstName: user.firstName,
+                lastName: user.lastName, accountType: user.accountType, facilityId: user.facilityId,
+                role: user.role || "staff" });
+        } catch { res.status(500).json({ message: "Failed to fetch user" }); }
     });
 
     // Set session manually for testing
@@ -695,7 +612,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
             };
 
             console.log('Manually setting session with ID:', req.sessionID);
-            console.log('Session data:', req.session.user);
 
             // Force save the session
             req.session.save((err) => {
@@ -817,6 +733,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     app.get('/uploads/:filename', async (req: Request, res: Response) => {
         try {
             const filename = req.params.filename;
+            if (!/^[A-Za-z0-9_.-]+$/.test(String(filename)) || filename === "." || filename === "..") return res.status(400).json({ message: "Invalid filename" });
+            res.setHeader("Cache-Control", "private, no-store");
             const authHeader = (req.headers.authorization || '') as string;
             const tokenFromHeader = authHeader.startsWith('Bearer ') ? authHeader.substring(7) : undefined;
             let tokenFromQuery: string | undefined;
@@ -834,8 +752,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             // Decode base64 JSON token to get userId (same format as isAuthenticatedToken)
             let userId: string | undefined;
             try {
-                const decoded = JSON.parse(Buffer.from(token, 'base64').toString());
-                userId = decoded.userId;
+                userId = verifyToken(token);
             } catch (e) {
                 return res.status(401).json({ message: 'Invalid token' });
             }
@@ -952,26 +869,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
     // =============== Patients API / Routes ================== //
 
     // Get all patients
-    app.get("/api/patients", async (req, res) => {
+    app.get("/api/patients", isAuthenticatedToken, async (req, res) => {
         try {
-            const { userId, facilityId } = req.query;
-            const filters: { userId?: string; facilityId?: string } = {};
-
-            if (userId && typeof userId === 'string') {
-                filters.userId = userId;
-            }
-
-            if (facilityId && typeof facilityId === 'string') {
-                filters.facilityId = facilityId;
-            }
-
-            const patients = await storage.getAllPatients(filters);
-            res.json(patients);
-        } catch (error) {
-            console.error("Error fetching patients:", error);
-            res.status(500).json({ message: "Failed to fetch patients" });
-        }
+            const user = await storage.getUser(req.user.userId);
+            const filter = user && patientFilter(user);
+            if (!filter) return res.status(403).json({ message: "Patient access denied" });
+            res.json(await storage.getAllPatients(filter));
+        } catch { res.status(500).json({ message: "Failed to fetch patients" }); }
     });
+
+    app.use("/api/patients/:id", isAuthenticatedToken, patientScope(storage));
 
     // Get facility members (patients + invited family members)
     app.get("/api/facility/members", async (req, res) => {
@@ -1049,8 +956,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     });
 
     // Create a new patient
-    app.post("/api/patients", async (req, res) => {
+    app.post("/api/patients", isAuthenticatedToken, async (req, res) => {
         try {
+            const user = await storage.getUser(req.user.userId);
+            const filter = user && patientFilter(user);
+            if (!filter || !("facilityId" in filter)) return res.status(403).json({ message: "Facility staff required" });
             // Handle the name field from frontend and split into firstName and lastName
             const { name, ...otherData } = req.body;
 
@@ -1067,7 +977,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             const patientData = {
                 firstName,
                 lastName,
-                ...otherData
+                ...otherData, facilityId: filter.facilityId, userId: null
             };
 
             const validatedData = insertPatientSchema.parse(patientData);
@@ -1184,7 +1094,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
             console.log("staffId: ", staffId);
             console.log("patientId: ", patientId);
-            console.log("User: ", req.session.user);
 
             const validatedData = insertStaffNoteSchema.parse({
                 ...req.body,
@@ -1304,7 +1213,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         try {
             console.log("Memory photos upload - req.user:", req.user);
             console.log("Memory photos upload - req.user?.userId:", req.user?.userId);
-            console.log("Memory photos upload - req.headers.authorization:", req.headers.authorization ? req.headers.authorization.substring(0, 50) + "..." : "none");
             
             const uploadedBy = req.user?.userId as string | undefined;
 
@@ -1317,7 +1225,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
             // Verify user exists in database before proceeding
             const user = await db.select().from(users).where(eq(users.id, uploadedBy)).limit(1);
-            console.log("Memory photos upload - Database query result:", user);
             if (user.length === 0) {
                 console.error("User not found in database:", uploadedBy);
                 return res.status(401).json({ message: "User not found in database" });
@@ -1340,7 +1247,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
             console.log("Request secure:", req.secure);
             console.log("Final protocol:", protocol);
             console.log("Request host:", req.get("host"));
-            console.log("Request headers:", req.headers);
             
             // Use environment variable for base URL if available, otherwise fall back to request host
             const baseUrl = process.env.BACKEND_BASE_URL || `${protocol}://${req.get("host")}`;
@@ -1861,7 +1767,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 userId: user.id,
             };
 
-            console.log("Session set:", req.session.user);
 
             // Force save the session and wait for it to complete
             req.session.save((err) => {
@@ -2093,18 +1998,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 })
                 .where(eq(users.id, user.id));
 
-            // Generate a simple token
-            const tokenData = {
-                userId: user.id,
-                email: user.email,
-                timestamp: Date.now()
-            };
-            console.log("Invite login endpoint: Token data:", tokenData);
-            console.log("Invite login endpoint: Current time:", new Date().toISOString());
-            console.log("Invite login endpoint: Timestamp value:", tokenData.timestamp);
-            
-            const token = Buffer.from(JSON.stringify(tokenData)).toString('base64');
-            console.log("Invite login endpoint: Generated token:", token.substring(0, 20) + "...");
+            const token = issueToken(user.id);
 
             console.log("Invite login successful:", user.id, "for facility:", facility.id);
 
@@ -2677,7 +2571,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
             secretConfigured: !!endpointSecret,
             secretStartsWith: endpointSecret?.substring(0, 10) + '...',
             secretLength: endpointSecret?.length,
-            expectedSecret: 'whsec_8cce5511dacfe3c5e98b9e65c2c0bae8def59f5ce8b4589347e67f548b65e0fd'
         });
     });
 
@@ -3953,19 +3846,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 return;
             }
 
-            // Get current user ID from the authorization token
-            const authHeader = req.headers.authorization;
-            let currentUserId: string | undefined;
-            
-            if (authHeader && authHeader.startsWith('Bearer ')) {
-                try {
-                    const token = authHeader.substring(7);
-                    const decoded = JSON.parse(Buffer.from(token, 'base64').toString());
-                    currentUserId = decoded.userId;
-                } catch (error) {
-                    console.error("Error decoding token:", error);
-                }
-            }
+            const currentUserId = req.user.userId;
 
             const [todaySessions, memoryPhotos, recentActivity] = await Promise.all([
                 storage.getTodaySessions(patientId),
@@ -3993,22 +3874,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
     // ==================== Patient Management ====================== //
 
     // Get user's associated patient ID
-    app.get("/api/user/patient", async (req, res) => {
+    app.get("/api/user/patient", isAuthenticatedToken, async (req, res) => {
         try {
-            const authHeader = req.headers.authorization;
-            if (!authHeader || !authHeader.startsWith('Bearer ')) {
-                res.status(401).json({ message: "Authorization header required" });
-                return;
-            }
-
-            const token = authHeader.substring(7);
-            const decoded = JSON.parse(Buffer.from(token, 'base64').toString());
-            const userId = decoded.userId;
-
-            if (!userId) {
-                res.status(401).json({ message: "Invalid token" });
-                return;
-            }
+            const userId = req.user.userId;
+            const user = await storage.getUser(userId);
+            const filter = user && patientFilter(user);
+            if (!filter || !("userId" in filter)) return res.status(403).json({ message: "Individual account required" });
 
             // First, try to find a patient associated with this user
             const patient = await storage.getPatientByUserId(userId);
